@@ -77,6 +77,23 @@ VOLUME_CONTROL = ""
 # TTS 语速（pyttsx3 rate 属性）
 TTS_RATE = 200
 
+# ============== 本地时区 ==============
+# 服药提醒时间、按星期过滤、GUI 时钟都必须按用户所在地时间判断；
+# 日志行与 API 的 timestamp 仍统一使用 UTC（便于服务端聚合）。
+# 设备面向国内用户，默认 Asia/Shanghai；可通过 MEDICATION_TIMEZONE
+# 设为任意 IANA 时区名（如 "UTC"、"America/New_York"）。
+try:
+    from zoneinfo import ZoneInfo
+    LOCAL_TZ = ZoneInfo(os.environ.get("MEDICATION_TIMEZONE", "Asia/Shanghai"))
+except Exception:  # pragma: no cover - 精简系统无 tzdata 时回退
+    LOCAL_TZ = timezone(datetime.timedelta(hours=8), "Asia/Shanghai")
+
+
+def local_now():
+    """返回用户本地时区的当前时间，供所有面向用户的时间判断使用。"""
+    return datetime.datetime.now(LOCAL_TZ)
+
+
 # 定时循环间隔（秒）
 CHECK_INTERVAL = 1
 
@@ -110,6 +127,10 @@ state = {
 }
 
 lock = threading.Lock()
+# 离线日志队列专用锁：queue_local_log 与 flush_local_logs 必须互斥地做「读-改-写」，
+# 否则 flush 末尾的 os.replace 会覆盖掉上传期间新追加的日志。
+queue_lock = threading.Lock()
+_flush_lock = threading.Lock()
 
 # 每个活跃提醒对应一个 Event，confirm_take 时 set() 以立即唤醒 alert_loop
 _alert_cancel_events: dict = {}
@@ -179,13 +200,38 @@ def connect_wifi(ssid, password):
         return False
 
 
+# 连通性探测地址：默认取业务服务器 origin，可用 NETWORK_PROBE_URL 覆盖
+NETWORK_PROBE_URL = os.environ.get("NETWORK_PROBE_URL", "").strip()
+
+
+def _probe_url():
+    """返回用于连通性探测的 URL（默认 BASE_URL 的 origin）。"""
+    if NETWORK_PROBE_URL:
+        return NETWORK_PROBE_URL
+    from urllib.parse import urlparse
+    p = urlparse(BASE_URL)
+    return f"{p.scheme}://{p.netloc}/"
+
+
 def check_network():
-    """检查网络连通性。使用上下文管理器确保 HTTP 连接正确关闭，防止 socket 泄漏。"""
+    """检查到业务服务器的连通性（不依赖第三方站点）。
+
+    原实现探测 https://www.google.com；设备部署在国内网络时该地址不可达，
+    check_network() 恒为 False：init_network() 永不注册/同步/上传，
+    main_loop() 每 30 秒的「网络恢复」检查也永远无法把 state["online"] 置回 True。
+
+    判定标准是能否与业务服务器完成一次 HTTP 往返，因此 4xx/5xx 也算连通
+    （链路已通，业务接口是否可用由 http_request() 单独校验）。
+    """
+    probe = _probe_url()
     try:
-        with urllib.request.urlopen("https://www.google.com", timeout=5) as resp:
+        with urllib.request.urlopen(probe, timeout=5) as resp:
             # 读取少量数据确认响应有效，然后上下文管理器自动关闭连接
             resp.read(1)
-            return resp.status == 200
+            return True
+    except urllib.error.HTTPError:
+        # 服务器返回了 HTTP 错误码，说明 TCP/TLS/HTTP 链路是通的
+        return True
     except Exception:
         return False
 
@@ -464,18 +510,36 @@ def upload_log(event_type, detail, photo_path=None):
     return False
 
 
+def _queue_tmp_path():
+    """每次写入用独立临时文件，避免两个线程共用同一个 .tmp 互相截断。"""
+    return f"{QUEUE_FILE}.tmp.{os.getpid()}.{threading.get_ident()}"
+
+
+def _read_queue():
+    if not os.path.exists(QUEUE_FILE):
+        return []
+    try:
+        with open(QUEUE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _write_queue(items):
+    # 使用临时文件 + os.replace 原子写入，防止断电/崩溃导致队列文件损坏
+    tmp_path = _queue_tmp_path()
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(items, f, ensure_ascii=False)
+    os.replace(tmp_path, QUEUE_FILE)
+
+
 def queue_local_log(payload):
     try:
-        queue = []
-        if os.path.exists(QUEUE_FILE):
-            with open(QUEUE_FILE, "r", encoding="utf-8") as f:
-                queue = json.load(f)
-        queue.append(payload)
-        # 使用临时文件 + os.replace 原子写入，防止断电/崩溃导致队列文件损坏
-        tmp_path = QUEUE_FILE + ".tmp"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(queue, f, ensure_ascii=False)
-        os.replace(tmp_path, QUEUE_FILE)
+        with queue_lock:
+            items = _read_queue()
+            items.append(payload)
+            _write_queue(items)
     except Exception as e:
         log(f"本地日志队列写入失败: {e}", "ERROR")
 
@@ -483,22 +547,35 @@ def queue_local_log(payload):
 def flush_local_logs():
     if not os.path.exists(QUEUE_FILE):
         return
+    # 两个 flush 并发时后者直接跳过，避免互相把队列当成「期间新增」而重复上传
+    if not _flush_lock.acquire(blocking=False):
+        return
     try:
-        with open(QUEUE_FILE, "r", encoding="utf-8") as f:
-            queue = json.load(f)
+        with queue_lock:
+            queue = _read_queue()
+        if not queue:
+            return
+
         remain = []
         for payload in queue:
             resp = http_request(API_LOGS, payload)
             if not (resp and resp.get("code") == 0):
                 remain.append(payload)
-        # 使用临时文件 + os.replace 原子写入，防止断电/崩溃导致队列丢失
-        tmp_path = QUEUE_FILE + ".tmp"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(remain, f, ensure_ascii=False)
-        os.replace(tmp_path, QUEUE_FILE)
-        log(f"刷新本地日志: 成功 {len(queue) - len(remain)}, 剩余 {len(remain)}")
+
+        # 只回写「本次快照中失败的条目」+「上传期间新追加的条目」。
+        # 原实现在上传完成后无条件 os.replace(remain)，会把上传期间
+        # queue_local_log() 写入的新日志整批覆盖掉（离线服药记录丢失）。
+        # 网络 I/O 放在锁外，避免 15s × N 的阻塞拖住业务线程写日志。
+        with queue_lock:
+            current = _read_queue()
+            new_items = current[len(queue):] if len(current) >= len(queue) else []
+            _write_queue(remain + new_items)
+        log(f"刷新本地日志: 成功 {len(queue) - len(remain)}, 剩余 {len(remain)}, "
+            f"期间新增 {len(new_items)}")
     except Exception as e:
         log(f"刷新本地日志失败: {e}", "ERROR")
+    finally:
+        _flush_lock.release()
 
 
 def query_drug_by_ocr(text):
@@ -530,7 +607,7 @@ def notify_emergency(contact="120"):
 
 def reset_fixed_trigger_if_new_day():
     """跨天时清空当日已触发固定提醒记录，避免第二天漏触发"""
-    today = datetime.datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    today = local_now().strftime("%Y-%m-%d")
     if state["current_date"] != today:
         state["current_date"] = today
         state["triggered_fixed_times"] = set()
@@ -540,7 +617,7 @@ def reset_fixed_trigger_if_new_day():
 def check_fixed_reminders():
     """检查固定服药提醒时间（9:00 / 13:00 / 17:00），每天每个时间点仅触发一次"""
     reset_fixed_trigger_if_new_day()
-    now_str = datetime.datetime.now(timezone.utc).strftime("%H:%M")
+    now_str = local_now().strftime("%H:%M")
     for t in FIXED_REMINDER_TIMES:
         if t == now_str and t not in state["triggered_fixed_times"]:
             state["triggered_fixed_times"].add(t)
@@ -557,7 +634,7 @@ def check_fixed_reminders():
 
 
 def check_reminders():
-    now = datetime.datetime.now(timezone.utc)
+    now = local_now()
     now_str = now.strftime("%H:%M")
     weekday = now.weekday() + 1
 
@@ -877,7 +954,7 @@ def clock_thread():
     while not _clock_stop_event.is_set():
         try:
             if gui and _gui_mode == "home":
-                now = datetime.datetime.now(timezone.utc)
+                now = local_now()
                 if _clock_time_obj is not None:
                     try:
                         _clock_time_obj.config(text=_format_time(now))
@@ -1062,7 +1139,7 @@ def main_loop():
     last_network_check = 0
 
     while True:
-        now = datetime.datetime.now(timezone.utc)
+        now = local_now()
         now_str = now.strftime("%H:%M")
 
         # 每分钟检查提醒（含固定时间提醒 9:00/13:00/17:00）
@@ -1103,18 +1180,24 @@ def main_loop():
 
 
 def _graceful_shutdown(signum, frame):
-    """SIGTERM 信号处理器：优雅关闭，确保状态持久化和线程清理"""
+    """SIGTERM 信号处理器：优雅关闭，保存当前状态并刷新离线日志。"""
     import signal
     signal.signal(signal.SIGTERM, signal.SIG_IGN)  # 防止重复触发
     print("[main] 收到 SIGTERM，正在优雅关闭...")
+    # save_config(cfg) 需要配置字典；原实现无参调用必然抛 TypeError，
+    # 又被 except Exception: pass 吞掉，导致关闭时状态从未落盘。
+    # 信号处理器里不取全局 lock（可能死锁），只做 list 浅拷贝。
     try:
-        save_config()
-    except Exception:
-        pass
+        cfg = load_config()
+        cfg["medicines"] = list(state["medicines"])
+        cfg["reminders"] = list(state["reminders"])
+        save_config(cfg)
+    except Exception as e:
+        print(f"[main] 状态保存失败: {e}")
     try:
         flush_local_logs()
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[main] 离线日志刷新失败: {e}")
     print("[main] 优雅关闭完成")
     sys.exit(0)
 
